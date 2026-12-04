@@ -7,9 +7,12 @@ root=kernel_root();out=output_dir();job=(root/'drivers/gpu/drm/asahi/g16/job.rs'
 link=job[job.index('struct CompletionLink {'):job.index('/// A job as the engine sees it.')]
 completion=job[job.index('pub(crate) struct Completions {'):job.index("/// The scheduler's view of a job.")]
 deferred=cleanup[cleanup.index("pub(crate) struct Deferred<T:"):]
-wrapped='_guard: crate::cleanup::Deferred<' in job
+wrapped='guard: Mutex<Option<crate::cleanup::Deferred<' in job
 mapping='struct MappingGuard {' in job
 mapping_source=job[job.index('struct MappingGuard {'):job.index('/// A completion link allocated')] if mapping else ''
+release_start=job.index('pub(crate) fn release_mapping_guard(&self) {')
+release_end=job.index('\n    }',release_start)+len('\n    }')
+release_source=job[release_start:release_end]
 if mapping:
     start=job.index('let guard = MappingGuard {');end=job.index(';',start)
     mapping_value=job[start:end].replace('let guard = ', '', 1)
@@ -53,14 +56,15 @@ impl Drop for Guard{fn drop(&mut self){assert!(!SIGNALLING.load(Ordering::Acquir
 mod mmu{pub(super) type VmJobGuard=super::Guard;}
 __MAPPING_SOURCE__
 type JobGuard=__GUARD_TYPE__;
-struct Job{completion:Mutex<CompletionLink>,vm:Arc<VmState>,_guard:JobGuard,scheduler_owner:Mutex<Option<Arc<Job>>>}
+struct Job{completion:Mutex<CompletionLink>,vm:Arc<VmState>,guard:Mutex<Option<JobGuard>>,scheduler_owner:Mutex<Option<Arc<Job>>>}
 impl Job{
     fn new(dropped:Arc<AtomicUsize>,lease_alive:Arc<AtomicBool>)->Arc<Self>{
         let vm=Arc::new(VmState{alive:lease_alive.clone()});
         let guard=Guard{dropped,lease_alive};let guard=__MAPPING_VALUE__;
-        let job=Arc::new(Self{completion:Mutex::new(CompletionLink::new()),vm,_guard:__GUARD_VALUE__,scheduler_owner:Mutex::new(None)});
+        let job=Arc::new(Self{completion:Mutex::new(CompletionLink::new()),vm,guard:Mutex::new(Some(__GUARD_VALUE__)),scheduler_owner:Mutex::new(None)});
         *job.scheduler_owner.lock()=Some(job.clone());job
     }
+    __RELEASE_SOURCE__
     fn complete(&self,_result:Result){
         // Force the scheduler-free race before complete_all drops its final Arc.
         // This models the callback's legal lifetime ordering, not the DRM internals.
@@ -78,9 +82,20 @@ __COMPLETIONS__
     SIGNALLING.store(false,Ordering::Release);queue.drain();assert_eq!(dropped.load(Ordering::Acquire),1);
     assert!(!lease_alive.load(Ordering::Acquire),"binding lease releases after mapping drain");
 }
-'''.replace('__DEFERRED__',deferred).replace('__LINK__',link).replace('__COMPLETIONS__',completion).replace('__MAPPING_SOURCE__',mapping_source).replace('__MAPPING_VALUE__',mapping_value).replace('__GUARD_TYPE__', 'Deferred<MappingGuard>' if mapping else ('Deferred<Guard>' if wrapped else 'Guard')).replace('__GUARD_VALUE__','Deferred::new(guard).unwrap()' if wrapped else 'guard')
+#[test]fn retained_aborted_job_releases_guard_deferred_while_keeping_vm_lease(){
+    let queue=Box::leak(Box::new(Queue{pending:Mutex::new(Vec::with_capacity(16))}));QUEUE.store(queue,Ordering::Release);
+    let dropped=Arc::new(AtomicUsize::new(0));let lease_alive=Arc::new(AtomicBool::new(true));let job=Job::new(dropped.clone(),lease_alive.clone());
+    let retained=vec![job.clone()];
+    SIGNALLING.store(true,Ordering::Release);job.release_mapping_guard();job.complete(Err(()));
+    assert_eq!(dropped.load(Ordering::Acquire),0,"aborted guard release must remain deferred under signalling");
+    assert!(lease_alive.load(Ordering::Acquire));
+    SIGNALLING.store(false,Ordering::Release);queue.drain();assert_eq!(dropped.load(Ordering::Acquire),1,"aborted guard must release once cleanup runs");
+    assert!(lease_alive.load(Ordering::Acquire),"retained aborted job must keep VM slot lease alive");
+    drop(retained);drop(job);assert!(!lease_alive.load(Ordering::Acquire));
+}
+'''.replace('__DEFERRED__',deferred).replace('__LINK__',link).replace('__COMPLETIONS__',completion).replace('__MAPPING_SOURCE__',mapping_source).replace('__RELEASE_SOURCE__',release_source).replace('__MAPPING_VALUE__',mapping_value).replace('__GUARD_TYPE__', 'Deferred<MappingGuard>' if mapping else ('Deferred<Guard>' if wrapped else 'Guard')).replace('__GUARD_VALUE__','Deferred::new(guard).unwrap()' if wrapped else 'guard')
 unit=out/'job-guard-release.rs';unit.write_text(harness);log=''
 for command in [rustc()+['--edition=2021','--test',str(unit),'-o',str(out/'job-guard-release')],[str(out/'job-guard-release'),'--nocapture','--test-threads=1']]:
     result=subprocess.run(command,stdout=subprocess.PIPE,stderr=subprocess.STDOUT,text=True);log+=result.stdout;print(result.stdout,end='');(out/'job-guard-release.log').write_text(log)
     if result.returncode:raise SystemExit(result.returncode)
-(out/'job-guard-release.json').write_text(json.dumps({'passed':True,'cpu_only':True,'tests':1,'scope':'Copied production Completions and cleanup::Deferred Drop/Deref/new with Job guard field selected from copied production source; kernel enqueue and scheduler release mocked. Forces final Arc release under signalling scope; no real mapping or lockdep execution.','source_sha256':{'job.rs':sha(root/'drivers/gpu/drm/asahi/g16/job.rs'),'cleanup.rs':sha(root/'drivers/gpu/drm/asahi/cleanup.rs')}},indent=2)+'\n')
+(out/'job-guard-release.json').write_text(json.dumps({'passed':True,'cpu_only':True,'tests':2,'scope':'Copied production Completions, release_mapping_guard, and cleanup::Deferred Drop/Deref/new with Job guard field selected from copied production source; kernel enqueue and scheduler release mocked. Forces final Arc release and retained abort guard release under signalling scope; no real mapping or lockdep execution.','source_sha256':{'job.rs':sha(root/'drivers/gpu/drm/asahi/g16/job.rs'),'cleanup.rs':sha(root/'drivers/gpu/drm/asahi/cleanup.rs')}},indent=2)+'\n')

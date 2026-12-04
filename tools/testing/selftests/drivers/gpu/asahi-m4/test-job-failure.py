@@ -33,7 +33,7 @@ def function(text, name):
     return function_from(text, 'fn ' + name + '(')
 
 queue_methods = '\n'.join(function(queue_source, name) for name in ['cancel', 'check', 'cancelled_through', 'is_compute_retired'])
-methods = '\n'.join(function(source, name) for name in ['latch_failure', 'complete', 'finish', 'is_started', 'try_start_inline', 'start', 'check_command_dependencies', 'command_retired', 'note_full_retirement', 'mark_terminal_retired', 'waits_on_queue'])
+methods = '\n'.join(function(source, name) for name in ['quarantine_guard', 'note_aborted', 'has_aborted', 'release_mapping_guard', 'latch_failure', 'complete', 'finish', 'is_started', 'try_start_inline', 'start', 'check_command_dependencies', 'command_retired', 'note_full_retirement', 'mark_terminal_retired', 'waits_on_queue'])
 push_method = function_from(source, 'pub(crate) fn push(&mut self, job: Arc<Job>')
 fence_methods = '\n'.join(function(fence_source, name) for name in ['dependency_status', 'check_dependencies', 'wait_dependencies'])
 harness = r'''
@@ -83,8 +83,14 @@ impl Status {
     }
 }
 struct Vm { status:Arc<Status> }
-struct Guard(AtomicBool);
-impl Guard { fn quarantine(&self) { self.0.store(true,Ordering::Release); } }
+struct Guard { quarantined:Arc<AtomicBool>, dropped:Arc<AtomicBool> }
+impl Guard { fn quarantine(&self) { self.quarantined.store(true,Ordering::Release); } }
+impl Drop for Guard { fn drop(&mut self) { self.dropped.store(true,Ordering::Release); } }
+struct GuardSlot(Mutex<Option<Guard>>);
+impl GuardSlot {
+    fn new(quarantined:Arc<AtomicBool>, dropped:Arc<AtomicBool>)->Self { Self(Mutex::new(Some(Guard{quarantined,dropped}))) }
+    fn lock(&self)->std::sync::MutexGuard<'_, Option<Guard>> { self.0.lock().unwrap() }
+}
 struct Progress { signaled:AtomicBool,sent:AtomicU32,next:AtomicU32,pending:AtomicBool }
 impl Progress {
     fn sent(&self)->u32 { self.sent.load(Ordering::Acquire) }
@@ -108,7 +114,7 @@ impl FenceOrigin {
     fn mark_failed(&self) { self.failed.store(true,Ordering::Release); }
     fn is_failed(&self)->bool { self.failed.load(Ordering::Acquire) }
 }
-struct Job { id:u64,vm:Vm,_guard:Guard,progress:Progress,started:AtomicBool,accepted:AtomicBool,fence:Fence,commands:Vec<()>,inputs:Vec<InputFence>,origin:Arc<FenceOrigin>,fw_waits:Vec<Arc<FenceOrigin>>,orders:Vec<Order>,queue:Arc<QueueState>,full_retired:AtomicU64,terminal_retired:AtomicBool }
+struct Job { id:u64,vm:Vm,guard:GuardSlot,aborted:AtomicBool,quarantined:Arc<AtomicBool>,guard_dropped:Arc<AtomicBool>,progress:Progress,started:AtomicBool,accepted:AtomicBool,fence:Fence,commands:Vec<()>,inputs:Vec<InputFence>,origin:Arc<FenceOrigin>,fw_waits:Vec<Arc<FenceOrigin>>,orders:Vec<Order>,queue:Arc<QueueState>,full_retired:AtomicU64,terminal_retired:AtomicBool }
 struct Shared { crashed:AtomicBool,sleeping:AtomicBool,recovering:AtomicBool,contended:AtomicBool,submitted:Mutex<Vec<u64>>,submit_result:Result }
 impl Shared {
     fn new()->Arc<Self> {
@@ -190,7 +196,9 @@ fn job_with_inputs(id:u64,status:Arc<Status>,inputs:Vec<InputFence>)->Arc<Job> {
 }
 fn job_with_orders(id:u64,status:Arc<Status>,inputs:Vec<InputFence>,orders:Vec<Order>,queue:Arc<QueueState>)->Arc<Job> {
     let origin=FenceOrigin::new(queue.clone(),[None,Some(orders.len() as u64)]);
-    Arc::new(Job{id,vm:Vm{status:status.clone()},_guard:Guard(AtomicBool::new(false)),
+    let quarantined=Arc::new(AtomicBool::new(false));
+    let guard_dropped=Arc::new(AtomicBool::new(false));
+    Arc::new(Job{id,vm:Vm{status:status.clone()},guard:GuardSlot::new(quarantined.clone(),guard_dropped.clone()),aborted:AtomicBool::new(false),quarantined,guard_dropped,
         progress:Progress{signaled:AtomicBool::new(false),sent:AtomicU32::new(0),next:AtomicU32::new(0),pending:AtomicBool::new(false)},started:AtomicBool::new(false),accepted:AtomicBool::new(true),
         fence:Fence{vm:status,signals:Mutex::new(vec![])},commands:vec![();orders.len()],inputs,origin,fw_waits:vec![],orders,queue,
         full_retired:AtomicU64::new(0),terminal_retired:AtomicBool::new(false)})
@@ -206,7 +214,7 @@ fn a_failed_vm_is_rejected_without_an_input_error() {
 fn hardware_error_is_latched_before_deferred_completions() {
     let status=Arc::new(Status::new()); let failed=job(1,status.clone()); let queued=job(2,status.clone());
     failed.latch_failure(EIO);
-    assert_eq!(status.get(),-5); assert!(failed._guard.0.load(Ordering::Acquire));
+    assert_eq!(status.get(),-5); assert!(failed.quarantined.load(Ordering::Acquire));
     assert!(failed.fence.signals.lock().unwrap().is_empty());
     let shared=Shared::new(); queued.start(&shared);
     assert!(shared.submitted.lock().unwrap().is_empty());
@@ -224,7 +232,7 @@ fn cancellation_reports_without_sticky_quarantine() {
     let status=Arc::new(Status::new()); let queued=job(1,status.clone());
     queued.latch_failure(ECANCELED); queued.complete(Err(ECANCELED));
     assert_eq!(status.get(),0); assert_eq!(status.reported.load(Ordering::Acquire),-125);
-    assert!(!queued._guard.0.load(Ordering::Acquire));
+    assert!(!queued.quarantined.load(Ordering::Acquire));
     assert_eq!(queued.fence.signals.lock().unwrap()[0],(Err(ECANCELED),-125));
 }
 #[test]
@@ -249,7 +257,7 @@ fn input_error_from_a_different_vm_prevents_all_publication() {
     assert!(shared.submitted.lock().unwrap().is_empty());
     assert_eq!(queued.fence.signals.lock().unwrap()[0],(Err(ECANCELED),-125));
     assert_eq!(queued.vm.status.get(),0);
-    assert!(!queued._guard.0.load(Ordering::Acquire),"never-published input failure needs no GPU quarantine");
+    assert!(!queued.quarantined.load(Ordering::Acquire),"never-published input failure needs no GPU quarantine");
 }
 #[test]
 fn every_command_checks_every_retained_input() {
@@ -298,7 +306,7 @@ fn inherited_cancellation_closes_only_the_queue_so_later_ordinals_cannot_hang() 
     assert_eq!(queued.queue.check(&queued.orders[0]),Err(ECANCELED));
     assert!(shared.submitted.lock().unwrap().is_empty());
     assert_eq!(queued.check_command_dependencies(1),Err(ECANCELED));
-    assert!(!queued._guard.0.load(Ordering::Acquire));
+    assert!(!queued.quarantined.load(Ordering::Acquire));
 }
 #[test]
 fn failed_producer_preserves_other_queues_and_does_not_bless_ordinal_holes() {
@@ -320,7 +328,7 @@ fn failed_producer_preserves_other_queues_and_does_not_bless_ordinal_holes() {
         assert_eq!(*shared.submitted.lock().unwrap(),vec![3]);
         assert_eq!(independent.check_command_dependencies(0),Ok(()));
         assert_eq!(status.get(),0);
-        assert!(!failed._guard.0.load(Ordering::Acquire));
+        assert!(!failed.quarantined.load(Ordering::Acquire));
     }
 }
 #[test]
@@ -416,7 +424,7 @@ fn terminal_full_error_keeps_sticky_status_without_mapping_quarantine() {
     assert_eq!(queued.check_command_dependencies(0),Err(EIO));
     queued.latch_failure(EIO); queued.complete(Err(EIO));
     assert_eq!(queued.vm.status.get(),-5);
-    assert!(!queued._guard.0.load(Ordering::Acquire));
+    assert!(!queued.quarantined.load(Ordering::Acquire));
     assert_eq!(queued.fence.signals.lock().unwrap()[0],(Err(EIO),-5));
 }
 #[test]
@@ -427,7 +435,7 @@ fn aborted_earlier_owner_cannot_gain_terminal_full_proof() {
     queued.note_full_retirement(0,1).unwrap();
     assert_eq!(queued.mark_terminal_retired(),Err(EIO));
     queued.latch_failure(EIO);
-    assert!(queued._guard.0.load(Ordering::Acquire));
+    assert!(queued.quarantined.load(Ordering::Acquire));
 }
 #[test]
 fn never_published_refusal_needs_no_mapping_quarantine() {
@@ -436,7 +444,7 @@ fn never_published_refusal_needs_no_mapping_quarantine() {
     queued.latch_failure(EINVAL); queued.complete(Err(EINVAL));
     assert_eq!(queued.vm.status.get(),0);
     assert_eq!(queued.queue.check(&queued.orders[0]),Err(ECANCELED));
-    assert!(!queued._guard.0.load(Ordering::Acquire));
+    assert!(!queued.quarantined.load(Ordering::Acquire));
 }
 #[test]
 fn never_published_capacity_failure_closes_only_its_queue() {
@@ -596,8 +604,10 @@ fn fw_wait_defers_until_producer_queue_publishes_and_propagates_failure() {
     let p_orders=vec![Order::new([0,0],[0,0],[NONE;2],[0;2],1).unwrap()];
     let c_orders=vec![Order::new([0,0],[0,0],[NONE;2],[0;2],1).unwrap()];
     let prod=job_with_orders(1,status.clone(),vec![],p_orders,q1.clone());
+    let q2_quarantined=Arc::new(AtomicBool::new(false));
+    let q2_dropped=Arc::new(AtomicBool::new(false));
     let cons=Arc::new(Job{
-        id:2,vm:Vm{status:status.clone()},_guard:Guard(AtomicBool::new(false)),
+        id:2,vm:Vm{status:status.clone()},guard:GuardSlot::new(q2_quarantined.clone(),q2_dropped.clone()),aborted:AtomicBool::new(false),quarantined:q2_quarantined,guard_dropped:q2_dropped,
         progress:Progress{signaled:AtomicBool::new(false),sent:AtomicU32::new(0),next:AtomicU32::new(0),pending:AtomicBool::new(false)},
         started:AtomicBool::new(false),accepted:AtomicBool::new(true),
         fence:Fence{vm:status,signals:Mutex::new(vec![])},commands:vec![()],inputs:vec![],
@@ -625,8 +635,10 @@ fn fw_wait_cancels_when_producer_queue_cancels_ordinal() {
     let p_orders=vec![Order::new([0,0],[0,0],[NONE;2],[0;2],1).unwrap()];
     let c_orders=vec![Order::new([0,0],[0,0],[NONE;2],[0;2],1).unwrap()];
     let prod=job_with_orders(1,status.clone(),vec![],p_orders.clone(),q1.clone());
+    let q2_quarantined=Arc::new(AtomicBool::new(false));
+    let q2_dropped=Arc::new(AtomicBool::new(false));
     let cons=Arc::new(Job{
-        id:2,vm:Vm{status:status.clone()},_guard:Guard(AtomicBool::new(false)),
+        id:2,vm:Vm{status:status.clone()},guard:GuardSlot::new(q2_quarantined.clone(),q2_dropped.clone()),aborted:AtomicBool::new(false),quarantined:q2_quarantined,guard_dropped:q2_dropped,
         progress:Progress{signaled:AtomicBool::new(false),sent:AtomicU32::new(0),next:AtomicU32::new(0),pending:AtomicBool::new(false)},
         started:AtomicBool::new(false),accepted:AtomicBool::new(true),
         fence:Fence{vm:status,signals:Mutex::new(vec![])},commands:vec![()],inputs:vec![],
@@ -637,6 +649,31 @@ fn fw_wait_cancels_when_producer_queue_cancels_ordinal() {
     assert_eq!(cons.check_command_dependencies(0),Ok(()));
     q1.cancel(&p_orders,0);
     assert_eq!(cons.check_command_dependencies(0),Err(ECANCELED));
+}
+#[test]
+fn aborted_job_releases_mapping_guard_after_quarantine_and_keeps_sticky_error() {
+    let status=Arc::new(Status::new());
+    let aborted=job(1,status.clone());
+    aborted.note_aborted();
+    assert!(aborted.has_aborted());
+    aborted.latch_failure(EIO);
+    assert!(aborted.quarantined.load(Ordering::Acquire));
+    assert!(!aborted.guard_dropped.load(Ordering::Acquire));
+    assert_eq!(status.get(),-5);
+    aborted.release_mapping_guard();
+    assert!(aborted.guard_dropped.load(Ordering::Acquire));
+    // Subsequent deferred fence completion must still signal cleanly without re-quarantining.
+    aborted.complete(Err(EIO));
+    assert_eq!(aborted.fence.signals.lock().unwrap()[0],(Err(EIO),-5));
+}
+#[test]
+fn release_mapping_guard_is_idempotent() {
+    let status=Arc::new(Status::new());
+    let j=job(1,status);
+    j.release_mapping_guard();
+    assert!(j.guard_dropped.load(Ordering::Acquire));
+    j.release_mapping_guard();
+    assert!(j.guard_dropped.load(Ordering::Acquire));
 }
 '''.replace('QUEUE_METHODS', queue_methods).replace('ORDER_SOURCE', order_source).replace('FENCE_METHODS', fence_methods).replace('METHODS', methods.replace('super::fence::','fence::').replace('super::command::','command::')).replace('PUSH_METHOD', push_method)
 

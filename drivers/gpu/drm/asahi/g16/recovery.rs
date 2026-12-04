@@ -77,7 +77,8 @@ pub(crate) struct Recovery {
     pub(crate) hang_kills: u64,
     /// Affected job fences failed even though every normal owner receipt arrived.
     pub(crate) affected_full_receipts: u64,
-    /// Passed aborts whose backing and VM lease remain quarantined until reboot.
+    /// Passed aborts whose kernel slot/PB backing and VM TTBAT lease stay quarantined until
+    /// reboot (user-mapping guards release once the job's flights finish retiring).
     pub(crate) aborted_receipts: u64,
     window_ns: u64,
     window_count: u32,

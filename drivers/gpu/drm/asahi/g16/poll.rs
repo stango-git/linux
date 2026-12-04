@@ -1768,8 +1768,10 @@ impl Firmware {
             }
             self.slots.quarantine(&mut f.claims);
             self.sync_quarantine_hints();
+            f.job.note_aborted();
             self.retain(&f.job);
             for j2 in f.group.iter() {
+                j2.note_aborted();
                 self.retain(j2);
             }
             self.recovery.aborted_receipts = self.recovery.aborted_receipts.saturating_add(1);
@@ -1884,12 +1886,11 @@ impl Firmware {
                 p.count.store(p.sent(), Ordering::Relaxed);
                 job.resources.discard_unpublished_renders();
             }
-            if receipt.owner_retired()
-                && self.engine.flights.iter().all(|other| {
-                    !Arc::ptr_eq(&other.job, &job)
-                        && other.group.iter().all(|member| !Arc::ptr_eq(member, &job))
-                })
-            {
+            let no_other_flights = self.engine.flights.iter().all(|other| {
+                !Arc::ptr_eq(&other.job, &job)
+                    && other.group.iter().all(|member| !Arc::ptr_eq(member, &job))
+            });
+            if receipt.owner_retired() && !job.has_aborted() && no_other_flights {
                 // This terminal error has no future publication, no other flight, and
                 // exact Full receipts for every published command. Preserve the sticky
                 // VM error without retaining mappings that the GPU can no longer access.
@@ -1906,6 +1907,9 @@ impl Firmware {
                 }
             }
             complete(done, &job, Err(error));
+            if job.has_aborted() && no_other_flights && self.recovery.failed().is_none() {
+                job.release_mapping_guard();
+            }
         }
         let job_done = p.next() >= p.sent() && p.sent() >= p.count();
         if job_done {
@@ -1924,12 +1928,11 @@ impl Firmware {
             p2.next.store(p2.count(), Ordering::Relaxed);
             match result {
                 Err(error) => {
-                    if receipt.owner_retired()
-                        && self.engine.flights.iter().all(|other| {
-                            !Arc::ptr_eq(&other.job, j2)
-                                && other.group.iter().all(|member| !Arc::ptr_eq(member, j2))
-                        })
-                    {
+                    let no_other_flights = self.engine.flights.iter().all(|other| {
+                        !Arc::ptr_eq(&other.job, j2)
+                            && other.group.iter().all(|member| !Arc::ptr_eq(member, j2))
+                    });
+                    if receipt.owner_retired() && !j2.has_aborted() && no_other_flights {
                         if let Err(proof_error) = j2.mark_terminal_retired() {
                             self.retain(j2);
                             complete(done, j2, Err(proof_error));
@@ -1939,6 +1942,9 @@ impl Firmware {
                         }
                     }
                     complete(done, j2, Err(error));
+                    if j2.has_aborted() && no_other_flights && self.recovery.failed().is_none() {
+                        j2.release_mapping_guard();
+                    }
                 }
                 Ok(()) => {
                     let s = &mut self.engine.stats;

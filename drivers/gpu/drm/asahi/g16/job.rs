@@ -25,9 +25,10 @@
 //! The engine owns an `Arc<Job>` from [`super::Firmware::enqueue`] on. It completes the job
 //! exactly once with [`Job::complete`] (later calls are ignored), through [`Completions`]
 //! collected under the device lock and [`complete_all`] after it is dropped. A job whose storage
-//! the firmware may still reference stays in `Engine::retained` (failed jobs until reboot): its
-//! [`mmu::VmJobGuard`] keeps the VM's mappings and its VM state keeps the VM's TTBAT slot until
-//! the last `Arc<Job>` drops.
+//! the firmware may still reference stays in `Engine::retained` (until reboot): its VM state
+//! keeps the VM's TTBAT slot until the last `Arc<Job>` drops, while aborted jobs release their
+//! [`mmu::VmJobGuard`] once all of their flights retire after a surviving recovery so user BOs
+//! unmap at process exit.
 
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use kernel::{
@@ -121,8 +122,12 @@ pub(crate) struct Job {
     /// is separate from an error result: an affected full receipt may still fail the job.
     terminal_retired: AtomicBool,
     /// Retains the VM's mappings (deferred unmaps, deferred VM close) while the firmware may
-    /// access them.
-    _guard: crate::cleanup::Deferred<MappingGuard>,
+    /// access them. Released once all flights of an aborted job retire after a surviving
+    /// recovery so user BOs unmap at process exit while the retained job keeps its VM state.
+    #[pin]
+    guard: Mutex<Option<crate::cleanup::Deferred<MappingGuard>>>,
+    /// At least one published flight of this job retired as `Retirement::Aborted`.
+    aborted: AtomicBool,
     /// Pushed to the scheduler: from now on the job counts as submitted work of its VM.
     accepted: AtomicBool,
     /// Handed to the engine (or refused at `run`): the scheduler no longer cancels it.
@@ -178,7 +183,8 @@ impl Job {
                 // Scheduler free can race the final off-lock completion reference.
                 // Prepare destruction work before acceptance; dropping a completed job
                 // within SignallingGuard must not drain mappings or take reservations.
-                _guard: crate::cleanup::Deferred::new(guard)?,
+                guard <- new_mutex!(Some(crate::cleanup::Deferred::new(guard)?), "g16::Job::guard"),
+                aborted: AtomicBool::new(false),
                 accepted: AtomicBool::new(false),
                 started: AtomicBool::new(false),
                 completion <- new_mutex!(CompletionLink::new(), "g16::Job::completion"),
@@ -191,6 +197,29 @@ impl Job {
     /// builds, `recovery::logic::LONG_DEADLINE_MS`).
     pub(crate) fn long(&self) -> bool {
         self.long
+    }
+
+    fn quarantine_guard(&self) {
+        if let Some(guard) = self.guard.lock().as_ref() {
+            guard.quarantine();
+        }
+    }
+
+    /// Marks this job as having retired a flight via `Retirement::Aborted`.
+    pub(crate) fn note_aborted(&self) {
+        self.aborted.store(true, Ordering::Release);
+    }
+
+    /// Whether any published flight of this job retired via `Retirement::Aborted`.
+    pub(crate) fn has_aborted(&self) -> bool {
+        self.aborted.load(Ordering::Acquire)
+    }
+
+    /// Releases the deferred user-mapping guard after all flights of an aborted job have retired,
+    /// allowing process-exit BO teardown without dropping the retained job or its VM slot lease.
+    pub(crate) fn release_mapping_guard(&self) {
+        let guard = self.guard.lock().take();
+        drop(guard);
     }
 
     /// Latches a hardware/publication failure before any later work can be published.
@@ -210,7 +239,7 @@ impl Job {
             self.vm.status.report_failure(error);
         } else {
             if !self.terminal_retired.load(Ordering::Acquire) {
-                self._guard.quarantine();
+                self.quarantine_guard();
             }
             self.vm.status.record(error);
         }
@@ -221,8 +250,8 @@ impl Job {
     /// call has an effect.
     ///
     /// A hardware failure makes the VM's error sticky: later SUBMITs, QUEUE_CREATEs and mapping changes
-    /// of the VM are refused (EIO), and mapping changes stay blocked while the job lives (the
-    /// engine retains a job the firmware may still reference).
+    /// of the VM are refused (EIO), and mapping changes stay blocked while the job's mapping
+    /// guard lives (an aborted job releases it once its flights retire; see `retire_oldest`).
     #[track_caller]
     pub(crate) fn complete(&self, result: Result) {
         self.finish(result, true);
@@ -250,7 +279,7 @@ impl Job {
             } else {
                 if engine && !self.terminal_retired.load(Ordering::Acquire) {
                     // Before the error fence becomes visible (G17's rule).
-                    self._guard.quarantine();
+                    self.quarantine_guard();
                 }
                 self.vm.status.record(error);
             }
